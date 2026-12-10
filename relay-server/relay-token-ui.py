@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -44,6 +45,7 @@ TOKENS_FILE = "/etc/web-adb-inspector-relay/tokens.json"
 TRAFFIC_CSV = "/var/lib/web-adb-inspector-relay/traffic.csv"
 RELAY_TOKEN_BIN = "/usr/local/bin/relay-token"
 SERVICE_NAME = "web-adb-inspector-relay.service"
+LOCAL_STATUS_URL = "http://127.0.0.1:8080/admin/status"
 
 
 def run_sudo(args: List[str], timeout: int = 8) -> subprocess.CompletedProcess:
@@ -75,15 +77,20 @@ def format_duration(sec: int) -> str:
     return f"{h}h {m}m"
 
 
-def make_key_icon(active: bool = True) -> QIcon:
-    """Draw a crisp key badge icon so the tray icon always looks sharp on the toolbar."""
+def make_key_icon(state: str = "idle") -> QIcon:
+    """Draw a crisp key badge icon: green=live traffic, blue=idle/ready, red=down."""
     size = 64
     pm = QPixmap(size, size)
     pm.fill(Qt.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
 
-    bg = QColor("#0a84ff") if active else QColor("#ff453a")
+    if state == "live":
+        bg = QColor("#30d158")
+    elif state == "err":
+        bg = QColor("#ff453a")
+    else:
+        bg = QColor("#0a84ff")
     p.setBrush(bg)
     p.setPen(Qt.NoPen)
     p.drawRoundedRect(4, 4, 56, 56, 14, 14)
@@ -91,15 +98,34 @@ def make_key_icon(active: bool = True) -> QIcon:
     pen = QPen(QColor("#ffffff"), 4.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
     p.setPen(pen)
     p.setBrush(Qt.NoBrush)
-    # Key ring
     p.drawEllipse(15, 22, 18, 18)
-    # Key shaft
     p.drawLine(33, 31, 50, 31)
-    # Key teeth
     p.drawLine(43, 31, 43, 39)
     p.drawLine(49, 31, 49, 37)
     p.end()
     return QIcon(pm)
+
+
+def fetch_live_status() -> Optional[Dict]:
+    try:
+        req = urllib.request.Request(LOCAL_STATUS_URL, method="GET")
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            if resp.status == 200:
+                return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+    return None
+
+
+def get_funnel_status() -> str:
+    try:
+        res = subprocess.run(["tailscale", "funnel", "status"], capture_output=True, text=True, timeout=3)
+        out = (res.stdout or "") + (res.stderr or "")
+        if "Funnel on" in out:
+            return "on"
+        return "off"
+    except Exception:
+        return "unknown"
 
 
 def read_tokens() -> List[Dict]:
@@ -236,18 +262,26 @@ class RelayTokenManager(QMainWindow):
         self.traffic_rows: List[Dict[str, str]] = []
         self.show_raw_tokens = False
 
-        self.icon_ok = make_key_icon(True)
-        self.icon_err = make_key_icon(False)
-        self.setWindowIcon(self.icon_ok)
+        self.icon_idle = make_key_icon("idle")
+        self.icon_live = make_key_icon("live")
+        self.icon_err = make_key_icon("err")
+        self.setWindowIcon(self.icon_idle)
+        self.live_data: Optional[Dict] = None
+        self.funnel_state: str = "checking"
 
         self._build_ui()
         self._setup_tray()
         self.refresh_all()
 
-        # Refresh service status & counts every 30s in the background
-        self.poll_timer = QTimer(self)
-        self.poll_timer.timeout.connect(self._poll_status_only)
-        self.poll_timer.start(30000)
+        # Real-time connectivity polling: every 2s when window visible, every 5s in tray
+        self.live_timer = QTimer(self)
+        self.live_timer.timeout.connect(self.refresh_live_status)
+        self.live_timer.start(2000)
+
+        # Funnel status check every 30s
+        self.funnel_timer = QTimer(self)
+        self.funnel_timer.timeout.connect(self._refresh_funnel)
+        self.funnel_timer.start(30000)
 
         if not start_in_tray:
             self.show()
@@ -342,7 +376,51 @@ class RelayTokenManager(QMainWindow):
 
         self.tabs.addTab(tok_tab, "Tokens")
 
-        # --- Tab 2: Traffic Log ---
+        # --- Tab 2: Live Connectivity ---
+        live_tab = QWidget()
+        live_layout = QVBoxLayout(live_tab)
+        live_layout.setContentsMargins(10, 10, 10, 10)
+        live_layout.setSpacing(8)
+
+        self.live_summary = QLabel("Live status: checking...")
+        self.live_summary.setStyleSheet(
+            "padding: 8px 10px; border-radius: 6px; background: #2c2c2e; color: #f2f2f7; font-weight: bold;"
+        )
+        live_layout.addWidget(self.live_summary)
+
+        live_layout.addWidget(QLabel("<b>Active Rooms</b>"))
+        self.rooms_table = QTableWidget(0, 6)
+        self.rooms_table.setHorizontalHeaderLabels(
+            ["Room Topic", "Participants", "Tokens", "IPs", "Duration", "Relayed (Msgs / Bytes)"]
+        )
+        self.rooms_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.rooms_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.rooms_table.setAlternatingRowColors(True)
+        self.rooms_table.verticalHeader().setVisible(False)
+        rhdr = self.rooms_table.horizontalHeader()
+        for col in range(6):
+            rhdr.setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        rhdr.setSectionResizeMode(3, QHeaderView.Stretch)
+        live_layout.addWidget(self.rooms_table, 1)
+
+        live_layout.addWidget(QLabel("<b>Connected Clients</b>"))
+        self.clients_table = QTableWidget(0, 7)
+        self.clients_table.setHorizontalHeaderLabels(
+            ["Role", "Token", "Client IP", "Room", "Connected", "Msgs (In/Out)", "Data (In / Out)"]
+        )
+        self.clients_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.clients_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.clients_table.setAlternatingRowColors(True)
+        self.clients_table.verticalHeader().setVisible(False)
+        chdr = self.clients_table.horizontalHeader()
+        for col in range(7):
+            chdr.setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        chdr.setSectionResizeMode(3, QHeaderView.Stretch)
+        live_layout.addWidget(self.clients_table, 1)
+
+        self.tabs.addTab(live_tab, "Live Connectivity")
+
+        # --- Tab 3: Traffic Log ---
         log_tab = QWidget()
         log_layout = QVBoxLayout(log_tab)
         log_layout.setContentsMargins(10, 10, 10, 10)
@@ -377,7 +455,7 @@ class RelayTokenManager(QMainWindow):
         self.statusBar().showMessage("Ready — changes apply immediately without restarting the relay.")
 
     def _setup_tray(self) -> None:
-        self.tray = QSystemTrayIcon(self.icon_ok, self)
+        self.tray = QSystemTrayIcon(self.icon_idle, self)
         self.tray.setToolTip("Web ADB Relay — Token Manager")
 
         self.tray_menu = QMenu()
@@ -446,33 +524,104 @@ class RelayTokenManager(QMainWindow):
         self.btn_revoke.setEnabled(is_active)
         self.btn_delete.setEnabled(has_sel)
 
-    def _poll_status_only(self) -> None:
-        status = get_service_status()
+    def _refresh_funnel(self) -> None:
+        self.funnel_state = get_funnel_status()
+
+    def refresh_live_status(self) -> None:
+        # Slow down polling slightly when hidden in tray to keep CPU near 0%
+        self.live_timer.setInterval(2000 if self.isVisible() else 5000)
+        self.live_data = fetch_live_status()
+        status = "active" if (self.live_data and self.live_data.get("ok")) else get_service_status()
         active_count = sum(1 for t in self.tokens if not t.get("revoked"))
         self._apply_status_ui(status, active_count)
+        if self.isVisible():
+            self._render_live_tables()
 
     def _apply_status_ui(self, status: str, active_count: int) -> None:
         is_ok = status == "active"
-        icon = self.icon_ok if is_ok else self.icon_err
+        live_clients = int(self.live_data.get("clientCount", 0)) if self.live_data else 0
+        live_rooms = int(self.live_data.get("topicCount", 0)) if self.live_data else 0
+        if not is_ok:
+            icon = self.icon_err
+            color = "#ff453a"
+            text = f"Relay: {status}"
+        elif live_clients > 0:
+            icon = self.icon_live
+            color = "#30d158"
+            text = f"Live: {live_clients} client{'s' if live_clients != 1 else ''} · {live_rooms} room{'s' if live_rooms != 1 else ''} · {active_count} tokens"
+        else:
+            icon = self.icon_idle
+            color = "#0a84ff"
+            text = f"Relay: idle · 0 clients · {active_count} active token{'s' if active_count != 1 else ''}"
         self.tray.setIcon(icon)
         self.setWindowIcon(icon)
-        color = "#30d158" if is_ok else "#ff453a"
-        text = f"Relay: {status} ({active_count} active token{'s' if active_count != 1 else ''})"
         self.status_badge.setText(text)
         self.status_badge.setStyleSheet(
             f"padding: 4px 10px; border-radius: 10px; background: #2c2c2e; color: {color}; font-weight: bold;"
         )
         self.tray_status_action.setText(text)
-        self.tray.setToolTip(f"Web ADB Relay — {text}")
+        self.tray.setToolTip(f"Web ADB Relay — {text} (Funnel: {self.funnel_state})")
+
+    def _render_live_tables(self) -> None:
+        if not self.live_data or not self.live_data.get("ok"):
+            self.live_summary.setText(f"Relay unreachable on 127.0.0.1:8080 · Tailscale Funnel: {self.funnel_state}")
+            self.rooms_table.setRowCount(0)
+            self.clients_table.setRowCount(0)
+            return
+
+        uptime = format_duration(int(self.live_data.get("uptimeSec", 0)))
+        c_cnt = int(self.live_data.get("clientCount", 0))
+        r_cnt = int(self.live_data.get("topicCount", 0))
+        vt_cnt = int(self.live_data.get("viewerTicketCount", 0))
+        self.live_summary.setText(
+            f"Relay: ACTIVE (uptime {uptime})  |  Tailscale Funnel: {self.funnel_state.upper()}  |  "
+            f"Live Clients: {c_cnt}  |  Active Rooms: {r_cnt}  |  Viewer Tickets: {vt_cnt}"
+        )
+
+        rooms = self.live_data.get("rooms", [])
+        self.rooms_table.setRowCount(len(rooms))
+        for i, rm in enumerate(rooms):
+            vals = [
+                rm.get("topic", ""),
+                str(rm.get("participants", 0)),
+                ", ".join(rm.get("tokenNames", [])),
+                " <-> ".join(rm.get("ips", [])),
+                format_duration(int(rm.get("durationSec", 0))),
+                f"{rm.get('msgs', 0)} msgs / {format_bytes(int(rm.get('bytes', 0)))}",
+            ]
+            for col, val in enumerate(vals):
+                self.rooms_table.setItem(i, col, QTableWidgetItem(val))
+
+        clients = self.live_data.get("clients", [])
+        self.clients_table.setRowCount(len(clients))
+        for i, cl in enumerate(clients):
+            role = str(cl.get("role", "")).upper()
+            vals = [
+                role,
+                cl.get("tokenName", ""),
+                cl.get("ip", ""),
+                ", ".join(cl.get("topics", [])) or "(unsubscribed)",
+                format_duration(int(cl.get("connectedSec", 0))),
+                f"{cl.get('msgsIn', 0)} / {cl.get('msgsOut', 0)}",
+                f"{format_bytes(int(cl.get('bytesIn', 0)))} / {format_bytes(int(cl.get('bytesOut', 0)))}",
+            ]
+            for col, val in enumerate(vals):
+                item = QTableWidgetItem(val)
+                if col == 0:
+                    item.setForeground(QColor("#30d158" if role == "HOST" else "#0a84ff"))
+                self.clients_table.setItem(i, col, item)
 
     def refresh_all(self) -> None:
         self.tokens = read_tokens()
         self.traffic_rows = read_traffic_rows()
         self.usage_by_token = aggregate_usage(self.traffic_rows)
-        status = get_service_status()
+        self.funnel_state = get_funnel_status()
+        self.live_data = fetch_live_status()
+        status = "active" if (self.live_data and self.live_data.get("ok")) else get_service_status()
         active_count = sum(1 for t in self.tokens if not t.get("revoked"))
         self._apply_status_ui(status, active_count)
         self._render_tokens_table()
+        self._render_live_tables()
         self._render_traffic_table()
         self._update_token_buttons()
 

@@ -265,6 +265,60 @@ const httpServer = createServer((req, res) => {
   const origin = req.headers.origin || '';
   const url = new URL(req.url || '/', 'http://localhost');
 
+  if (url.pathname === '/admin/status') {
+    // Strictly localhost-only: block anything proxied via Tailscale Funnel (x-forwarded-for / origin)
+    const remote = req.socket?.remoteAddress || '';
+    const isDirectLoopback = (remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1')
+      && !req.headers['x-forwarded-for']
+      && !req.headers.origin;
+    if (!isDirectLoopback) {
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'localhost_only' }));
+      return;
+    }
+    pruneExpiredTickets();
+    const now = Date.now();
+    const clients = [];
+    for (const ws of wss.clients) {
+      if (ws.readyState !== WebSocket.OPEN) continue;
+      clients.push({
+        role: ws._allowedTopic ? 'viewer' : 'host',
+        tokenName: ws._tokenName || 'unknown',
+        ip: ws._clientIp || '',
+        topics: Array.from(ws._topics || []),
+        connectedSec: Math.max(0, Math.round((now - (ws._startTime?.getTime() || now)) / 1000)),
+        msgsIn: ws._msgsIn || 0,
+        msgsOut: ws._msgsOut || 0,
+        bytesIn: ws._bytesIn || 0,
+        bytesOut: ws._bytesOut || 0,
+      });
+    }
+    const rooms = [];
+    for (const [topic, subs] of topics) {
+      const rs = roomStats.get(topic);
+      rooms.push({
+        topic,
+        participants: subs.size,
+        tokenNames: rs ? Array.from(rs.tokenNames) : [],
+        ips: rs ? Array.from(rs.ips) : [],
+        durationSec: rs ? Math.max(0, Math.round((now - rs.startTime.getTime()) / 1000)) : 0,
+        msgs: rs ? rs.msgs : 0,
+        bytes: rs ? rs.bytes : 0,
+      });
+    }
+    res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+    res.end(JSON.stringify({
+      ok: true,
+      uptimeSec: Math.round(process.uptime()),
+      clientCount: clients.length,
+      topicCount: rooms.length,
+      viewerTicketCount: viewerTickets.size,
+      clients,
+      rooms,
+    }));
+    return;
+  }
+
   if (url.pathname === '/auth/verify' || url.pathname === '/auth/room-ticket' || url.pathname === '/auth/revoke-ticket') {
     const headers = buildCorsHeaders(origin);
     if (req.method === 'OPTIONS') {
